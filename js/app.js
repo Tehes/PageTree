@@ -3,6 +3,7 @@ Imports
 ---------------------------------------------------------------------------------------------------*/
 import { parseMd } from "https://cdn.jsdelivr.net/gh/Tehes/parseMD@main/parseMD.js";
 import { renderTemplate } from "https://cdn.jsdelivr.net/gh/Tehes/vanillaTemplates@v0.18.1/core/renderTemplate.js";
+import { initServiceWorker } from "./service-worker-registration.js";
 
 /* --------------------------------------------------------------------------------------------------
 Configuration
@@ -21,6 +22,9 @@ Variables
 ---------------------------------------------------------------------------------------------------*/
 let fileType;
 let files = [];
+const USE_SERVICE_WORKER = false;
+const SERVICE_WORKER_VERSION = "2026-12-13-v1";
+const AUTO_RELOAD_ON_SW_UPDATE = true;
 const contentElement = document.querySelector("main");
 
 /* --------------------------------------------------------------------------------------------------
@@ -168,6 +172,12 @@ function init() {
 	globalThis.addEventListener("hashchange", router, false);
 	globalThis.addEventListener("DOMContentLoaded", buildMenu, false);
 	document.addEventListener("click", checkFileType, false);
+
+	initServiceWorker({
+		useServiceWorker: USE_SERVICE_WORKER,
+		serviceWorkerVersion: SERVICE_WORKER_VERSION,
+		autoReloadOnSwUpdate: AUTO_RELOAD_ON_SW_UPDATE,
+	});
 }
 
 globalThis.app = {
@@ -175,38 +185,3 @@ globalThis.app = {
 };
 
 globalThis.app.init();
-
-/* --------------------------------------------------------------------------------------------------
-Service Worker configuration. Toggle 'useServiceWorker' to enable or disable the Service Worker.
----------------------------------------------------------------------------------------------------*/
-const useServiceWorker = false; // Set to "true" if you want to register the Service Worker, "false" to unregister
-
-async function registerServiceWorker() {
-	try {
-		const currentPath = globalThis.location.pathname;
-		const registration = await navigator.serviceWorker.register(`${currentPath}service-worker.js`);
-		console.log("Service Worker registered with scope:", registration.scope);
-	} catch (error) {
-		console.log("Service Worker registration failed:", error);
-	}
-}
-
-async function unregisterServiceWorkers() {
-	const registrations = await navigator.serviceWorker.getRegistrations();
-	for (const registration of registrations) {
-		const success = await registration.unregister();
-		if (success) {
-			console.log("Service Worker successfully unregistered.");
-		}
-	}
-}
-
-if ("serviceWorker" in navigator) {
-	globalThis.addEventListener("load", async () => {
-		if (useServiceWorker) {
-			await registerServiceWorker();
-		} else {
-			await unregisterServiceWorkers();
-		}
-	});
-}

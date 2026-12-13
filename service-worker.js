@@ -26,78 +26,117 @@
  * invalidation logic, independent of the service worker cache.
  */
 
-const CACHE_NAME = "--SPA-cache-v1";
+/* --------------------------------------------------------------------------------------------------
+ * Generic Service Worker template
+ * - Per project cache namespace based on PROJECT_SLUG
+ * - Cleans up only this project's SW caches
+ -------------------------------------------------------------------------------------------------- */
 
-// A Map that tracks network requests during the session
-const sessionCacheMap = new Map();
+/**
+ * slug must follow the exact same logic used on the client:
+ * - GitHub Pages (user.github.io/project/...) -> slug = the first path segment (the project folder name)
+ * - All other hosts (localhost, custom domains, etc.): slug = hostname
+ */
+function getProjectSlugFromSW() {
+	const scopeUrl = new URL(self.registration.scope);
+	const hostname = scopeUrl.hostname;
+	const pathParts = scopeUrl.pathname.split("/").filter(Boolean);
 
-// Install event: Skip waiting to activate the service worker immediately
+	const isGitHubPages = hostname.endsWith("github.io");
+
+	if (isGitHubPages && pathParts.length > 0) {
+		return pathParts[0].toLowerCase();
+	}
+
+	return hostname.replace(/[^\w-]/g, "_").toLowerCase();
+}
+
+const PROJECT_SLUG = getProjectSlugFromSW();
+const VERSION = new URL(self.location).searchParams.get("v") || "default";
+const CACHE_PREFIX = `${PROJECT_SLUG}-cache-`;
+const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
+
+// Define allowed origins for caching
+const ALLOWED_ORIGINS = new Set([
+	self.location.origin,
+	"https://fonts.googleapis.com",
+	"https://fonts.gstatic.com",
+	// add more if needed
+]);
+
 self.addEventListener("install", () => {
-    self.skipWaiting();
+	self.skipWaiting();
 });
 
-// Fetch event: Handle network-first on the first request, then cache-only for the rest of the session
-self.addEventListener("fetch", event => {
-    // Handle only GET requests
-    if (event.request.method === "GET") {
-        const sessionFlag = event.request.url;
-        const requestUrl = new URL(event.request.url);
-        // Static pages in this scope read query parameters only on the client.
-        const isStaticHtmlNavigation = event.request.mode === "navigate" &&
-            requestUrl.href.startsWith(self.registration.scope) &&
-            (requestUrl.pathname.endsWith("/") || /\.html?$/i.test(requestUrl.pathname));
-        const cacheKey = isStaticHtmlNavigation ? requestUrl.origin + requestUrl.pathname : event.request;
-        const matchCached = () => isStaticHtmlNavigation
-            ? caches.open(CACHE_NAME).then(cache => cache.match(cacheKey))
-            : caches.match(event.request);
-
-        // Check if we've already fetched this file from the network in this session
-        if (sessionCacheMap.has(sessionFlag)) {
-            // Already fetched in this session – use cache only
-            console.log(`Serving from cache: ${event.request.url}`);
-            event.respondWith(
-                matchCached().then(cachedResponse => 
-                    cachedResponse || fetch(event.request)  // If not in cache, fallback to network
-                )
-            );
-        } else {
-            // First fetch: Use network-before-cache strategy
-            event.respondWith(
-                fetch(event.request).then(networkResponse => {
-                    console.log(`Fetched from network: ${event.request.url}`);
-                    // Cache the response and set the session flag
-                    return caches.open(CACHE_NAME).then(cache => {
-                        if (!isStaticHtmlNavigation || networkResponse.ok) {
-                            cache.put(cacheKey, networkResponse.clone());
-                        }
-                        sessionCacheMap.set(sessionFlag, true);  // Mark session entry
-                        return networkResponse;  // Return the network response
-                    });
-                }).catch(() => {
-                    console.log(`Network failed, serving from cache (if available): ${event.request.url}`);
-                    // If network fails, use the cache
-                    return matchCached();
-                })
-            );
-        }
-    } else {
-        // For non-GET requests, fetch directly from the network
-        event.respondWith(fetch(event.request));
-    }
+self.addEventListener("message", (event) => {
+	if (event?.data?.type === "SKIP_WAITING") {
+		self.skipWaiting();
+	}
 });
 
-// Activate event to clear old caches
-self.addEventListener("activate", event => {
-    const cacheWhitelist = [CACHE_NAME];  // Keep only the current cache
-    event.waitUntil(
-        caches.keys().then(cacheNames => Promise.all(
-            cacheNames.map(cacheName => {
-                if (!cacheWhitelist.includes(cacheName)) {
-                    console.log(`Deleting old cache: ${cacheName}`);
-                    return caches.delete(cacheName);
-                }
-            })
-        ))
-    );
-    self.clients.claim();
+// Example: cache-first / stale-while-revalidate for GET requests
+self.addEventListener("fetch", (event) => {
+	if (event.request.method !== "GET") return;
+
+	const requestUrl = new URL(event.request.url);
+
+	if (!ALLOWED_ORIGINS.has(requestUrl.origin)) {
+		return;
+	}
+
+	// Static pages in this scope read query parameters only on the client.
+	const isStaticHtmlNavigation = event.request.mode === "navigate" &&
+		requestUrl.href.startsWith(self.registration.scope) &&
+		(requestUrl.pathname.endsWith("/") || /\.html?$/i.test(requestUrl.pathname));
+	const cacheKey = isStaticHtmlNavigation ? requestUrl.origin + requestUrl.pathname : event.request;
+
+	event.respondWith(
+		caches.open(CACHE_NAME).then(async (cache) => {
+			const cached = await cache.match(cacheKey);
+
+			const fetchPromise = fetch(event.request)
+				.then((networkResponse) => {
+					if (!networkResponse) {
+						return networkResponse;
+					}
+
+					const isOk = networkResponse.ok;
+					const isOpaque = networkResponse.type === "opaque";
+
+					// Cache normal 200 OK responses and opaque cross origin responses (e.g. Google Fonts)
+					if (isOk || isOpaque) {
+						cache.put(cacheKey, networkResponse.clone());
+					}
+
+					return networkResponse;
+				})
+				.catch(() => cached || Promise.reject());
+
+			return cached || fetchPromise;
+		}),
+	);
+});
+
+// Clean up old caches for this project only
+self.addEventListener("activate", (event) => {
+	event.waitUntil(
+		caches
+			.keys()
+			.then((names) =>
+				Promise.all(
+					names
+						.filter((name) => {
+							// only caches of this project
+							if (!name.startsWith(CACHE_PREFIX)) return false;
+							// keep current cache
+							if (name === CACHE_NAME) return false;
+							// never touch data caches like "<slug>-data-cache"
+							if (name.includes("-data-cache")) return false;
+							return true;
+						})
+						.map((name) => caches.delete(name)),
+				)
+			),
+	);
+	self.clients.claim();
 });
