@@ -13,13 +13,22 @@ self.addEventListener("fetch", event => {
     // Handle only GET requests
     if (event.request.method === "GET") {
         const sessionFlag = event.request.url;
+        const requestUrl = new URL(event.request.url);
+        // Static pages in this scope read query parameters only on the client.
+        const isStaticHtmlNavigation = event.request.mode === "navigate" &&
+            requestUrl.href.startsWith(self.registration.scope) &&
+            (requestUrl.pathname.endsWith("/") || /\.html?$/i.test(requestUrl.pathname));
+        const cacheKey = isStaticHtmlNavigation ? requestUrl.origin + requestUrl.pathname : event.request;
+        const matchCached = () => isStaticHtmlNavigation
+            ? caches.open(CACHE_NAME).then(cache => cache.match(cacheKey))
+            : caches.match(event.request);
 
         // Check if we've already fetched this file from the network in this session
         if (sessionCacheMap.has(sessionFlag)) {
             // Already fetched in this session – use cache only
             console.log(`Serving from cache: ${event.request.url}`);
             event.respondWith(
-                caches.match(event.request).then(cachedResponse => 
+                matchCached().then(cachedResponse => 
                     cachedResponse || fetch(event.request)  // If not in cache, fallback to network
                 )
             );
@@ -30,14 +39,16 @@ self.addEventListener("fetch", event => {
                     console.log(`Fetched from network: ${event.request.url}`);
                     // Cache the response and set the session flag
                     return caches.open(CACHE_NAME).then(cache => {
-                        cache.put(event.request, networkResponse.clone());
+                        if (!isStaticHtmlNavigation || networkResponse.ok) {
+                            cache.put(cacheKey, networkResponse.clone());
+                        }
                         sessionCacheMap.set(sessionFlag, true);  // Mark session entry
                         return networkResponse;  // Return the network response
                     });
                 }).catch(() => {
                     console.log(`Network failed, serving from cache (if available): ${event.request.url}`);
                     // If network fails, use the cache
-                    return caches.match(event.request);
+                    return matchCached();
                 })
             );
         }
